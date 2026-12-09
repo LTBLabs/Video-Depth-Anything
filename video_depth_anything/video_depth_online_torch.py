@@ -89,14 +89,36 @@ class VideoDepthAnythingOnline(nn.Module):
         self.depth_list_aligned = []
         self.ref_align = []
 
+    # Max ViT tokens pushed through the DINOv2 encoder at once. Frames are independent in the
+    # encoder, so splitting the window into frame chunks is exact and bounds activation memory.
+    encoder_max_tokens = 2 ** 17
+
+    def forward_features(self, x):
+        B, T, C, H, W = x.shape
+        frames = x.flatten(0, 1)
+        n_frames = frames.shape[0]
+        chunk = max(1, self.encoder_max_tokens // ((H // 14) * (W // 14)))
+        features = None
+        for i in range(0, n_frames, chunk):
+            out = self.pretrained.get_intermediate_layers(
+                frames[i:i + chunk], self.intermediate_layer_idx[self.encoder], return_class_token=True)
+            if features is None:
+                features = [tuple(torch.empty((n_frames, *t.shape[1:]), dtype=t.dtype, device=t.device)
+                                  for t in layer) for layer in out]
+            for dst, src in zip(features, out):
+                dst[0][i:i + chunk] = src[0]
+                dst[1][i:i + chunk] = src[1]
+            del out
+        return features
+
     def forward(self, x):
         B, T, C, H, W = x.shape
         patch_h, patch_w = H // 14, W // 14
 
-        features = self.pretrained.get_intermediate_layers(
-            x.flatten(0, 1), self.intermediate_layer_idx[self.encoder], return_class_token=True)
+        features = self.forward_features(x)
 
         depth = self.head(features, patch_h, patch_w, T, return_hidden_state_list=False)[0]
+        del features
         depth = F.interpolate(depth, size=(H, W), mode="bilinear", align_corners=True).to(depth.dtype)
         depth = F.relu(depth)
         return depth.squeeze(1).unflatten(0, (B, T))  # return shape [B, T, H, W]
@@ -148,7 +170,7 @@ class VideoDepthAnythingOnline(nn.Module):
             new_overlap_input = cur_input[:, -OVERLAP:].detach().clone()
             cur_input = torch.cat((self.overlap_input, cur_input), dim=1)
             self.overlap_input = new_overlap_input
-            cur_input[:, :OVERLAP, ...] = self.pre_input[:, KEYFRAMES, ...]
+            cur_input[:, :OVERLAP, ...] = self.pre_input
 
         if cur_input.device.type == "cuda":
             with torch.no_grad(), torch.autocast(device_type=cur_input.device.type, enabled=use_amp):
@@ -160,10 +182,11 @@ class VideoDepthAnythingOnline(nn.Module):
         depth = depth.flatten(0, 1).unsqueeze(1)
         depth = depth.float()
         depth_list = [depth[i][0] for i in range(depth.shape[0])]
+        # only the keyframes are reused by the next window
         if self.pre_input is None:
-            self.pre_input = cur_input.detach()
+            self.pre_input = cur_input[:, KEYFRAMES, ...].detach().clone()
         else:
-            self.pre_input.copy_(cur_input.detach())
+            self.pre_input.copy_(cur_input[:, KEYFRAMES, ...].detach())
 
         # gc.collect()
 

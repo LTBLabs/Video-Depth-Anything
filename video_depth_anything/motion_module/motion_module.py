@@ -100,38 +100,67 @@ class TemporalTransformer3DModel(nn.Module):
         )
         self.proj_out = nn.Linear(inner_dim, in_channels)
 
+    # Upper bound on (tokens x channels) processed at once. Attention in this module is purely
+    # temporal, so every spatial position is independent: splitting over spatial positions is exact
+    # and caps the activation memory (the GEGLU feed-forward expands channels 8x).
+    max_chunk_elements = 2 ** 26
+
     def forward(self, hidden_states, encoder_hidden_states=None, attention_mask=None,
                 cached_hidden_state_list=None, return_hidden_state_list=True):
         assert hidden_states.dim() == 5, f"Expected hidden_states to have ndim=5, but got ndim={hidden_states.dim()}."
-        output_hidden_state_list = []
 
         video_length = hidden_states.shape[2]
         hidden_states = rearrange(hidden_states, "b c f h w -> (b f) c h w")
 
         batch, channel, height, width = hidden_states.shape
+        b = batch // video_length
         residual = hidden_states
 
-        hidden_states = self.norm(hidden_states)
-        inner_dim = hidden_states.shape[1]
-        hidden_states = hidden_states.permute(0, 2, 3, 1).reshape(batch, height * width, inner_dim).contiguous()
-        hidden_states = self.proj_in(hidden_states)
+        # GroupNorm statistics span the whole frame, so it is applied before chunking.
+        hidden_states = self.norm(hidden_states).flatten(2).transpose(1, 2)  # (b f) (h w) c, a view
 
-        # Transformer Blocks
+        n_tokens = height * width
+        cached_len = cached_hidden_state_list[0].shape[1] if cached_hidden_state_list else 0
+        rows = batch + b * cached_len
+        inner_dim = self.proj_in.out_features
+        chunk = max(1, min(n_tokens, self.max_chunk_elements // max(1, rows * inner_dim)))
+
         if cached_hidden_state_list is not None:
             n = len(cached_hidden_state_list) // len(self.transformer_blocks)
         else:
             n = 0
-        for i, block in enumerate(self.transformer_blocks):
-            hidden_states, hidden_state_list = block(hidden_states, encoder_hidden_states=encoder_hidden_states, video_length=video_length, attention_mask=attention_mask,
-                                                     cached_hidden_state_list=cached_hidden_state_list[i*n:(i+1)*n] if n else None,
-                                                     return_hidden_state_list=return_hidden_state_list)
-            output_hidden_state_list.extend(hidden_state_list)
+
+        output = None
+        hidden_chunks = []
+        for start in range(0, n_tokens, chunk):
+            end = min(start + chunk, n_tokens)
+            x = self.proj_in(hidden_states[:, start:end])
+            chunk_hidden = []
+            for i, block in enumerate(self.transformer_blocks):
+                block_cache = None
+                if n:
+                    # cache layout is (b d) f c: select the same spatial slice
+                    block_cache = [c.unflatten(0, (b, n_tokens))[:, start:end].flatten(0, 1)
+                                   for c in cached_hidden_state_list[i * n:(i + 1) * n]]
+                x, hidden_state_list = block(x, encoder_hidden_states=encoder_hidden_states, video_length=video_length,
+                                             attention_mask=attention_mask, cached_hidden_state_list=block_cache,
+                                             return_hidden_state_list=return_hidden_state_list)
+                chunk_hidden.extend(hidden_state_list)
+            x = self.proj_out(x)
+            if output is None:
+                output = torch.empty((batch, n_tokens, x.shape[-1]), dtype=x.dtype, device=x.device)
+            output[:, start:end] = x
+            del x
+            hidden_chunks.append(chunk_hidden)
+
+        output_hidden_state_list = []
+        for j in range(len(hidden_chunks[0])):
+            parts = [hc[j].unflatten(0, (b, -1)) for hc in hidden_chunks]
+            output_hidden_state_list.append(torch.cat(parts, dim=1).flatten(0, 1) if len(parts) > 1 else parts[0].flatten(0, 1))
 
         # output
-        hidden_states = self.proj_out(hidden_states)
-        hidden_states = hidden_states.reshape(batch, height, width, inner_dim).permute(0, 3, 1, 2).contiguous()
-
-        output = hidden_states + residual
+        output = output.transpose(1, 2).reshape(batch, -1, height, width)
+        output = output + residual
         output = rearrange(output, "(b f) c h w -> b c f h w", f=video_length)
 
         return output, output_hidden_state_list
