@@ -50,76 +50,78 @@ class DPTHeadTemporal(DPTHead):
                            **motion_module_kwargs)
         ])
 
-    def forward(self, out_features, patch_h, patch_w, frame_length, micro_batch_size=4, cached_hidden_state_list=None):
-        out = []
-        for i, x in enumerate(out_features):
-            if self.use_clstoken:
-                x, cls_token = x[0], x[1]
-                readout = cls_token.unsqueeze(1).expand_as(x)
-                x = self.readout_projects[i](torch.cat((x, readout), -1))
-            else:
-                x = x[0]
+    # Pixel budget per micro-batch for the full-resolution part of the head (refinenet2/1 + output convs).
+    # 4.2M px ~= 2 frames at 1078x1918 or 8 frames at 518x924.
+    micro_batch_pixels = 1078 * 1918 * 2
 
-            x = x.permute(0, 2, 1).reshape((x.shape[0], x.shape[-1], patch_h, patch_w)).contiguous()
+    def _project(self, out_features, i, patch_h, patch_w, start=None, end=None):
+        x = out_features[i]
+        if self.use_clstoken:
+            x, cls_token = x[0][start:end], x[1][start:end]
+            readout = cls_token.unsqueeze(1).expand_as(x)
+            x = self.readout_projects[i](torch.cat((x, readout), -1))
+        else:
+            x = x[0][start:end]
+        x = x.permute(0, 2, 1).reshape((x.shape[0], x.shape[-1], patch_h, patch_w)).contiguous()
+        x = self.projects[i](x)
+        return self.resize_layers[i](x)
 
-            B, T = x.shape[0] // frame_length, frame_length
-            x = self.projects[i](x)
-            x = self.resize_layers[i](x)
+    def _temporal(self, idx, x, B, T, cache, return_hidden_states):
+        x, h = self.motion_modules[idx](x.unflatten(0, (B, T)).permute(0, 2, 1, 3, 4), None, None, cache,
+                                        return_hidden_states=return_hidden_states)
+        return x.permute(0, 2, 1, 3, 4).flatten(0, 1), h
 
-            out.append(x)
-
-        layer_1, layer_2, layer_3, layer_4 = out
-
-        B, T = layer_1.shape[0] // frame_length, frame_length
+    def forward(self, out_features, patch_h, patch_w, frame_length, micro_batch_size=None, cached_hidden_state_list=None,
+                return_hidden_states=True):
+        batch_size = out_features[0][0].shape[0]
+        B, T = batch_size // frame_length, frame_length
         if cached_hidden_state_list is not None:
             N = len(cached_hidden_state_list) // len(self.motion_modules)
         else:
             N = 0
+        caches = [cached_hidden_state_list[k * N:(k + 1) * N] if N else None for k in range(len(self.motion_modules))]
 
-        layer_3, h0 = self.motion_modules[0](layer_3.unflatten(0, (B, T)).permute(0, 2, 1, 3, 4), None, None, cached_hidden_state_list[0:N] if N else None)
-        layer_3 = layer_3.permute(0, 2, 1, 3, 4).flatten(0, 1)
-        layer_4, h1 = self.motion_modules[1](layer_4.unflatten(0, (B, T)).permute(0, 2, 1, 3, 4), None, None, cached_hidden_state_list[N:2*N] if N else None)
-        layer_4 = layer_4.permute(0, 2, 1, 3, 4).flatten(0, 1)
-
-        layer_1_rn = self.scratch.layer1_rn(layer_1)
-        layer_2_rn = self.scratch.layer2_rn(layer_2)
+        # Low-resolution, temporally-mixed branch (needs all T frames at once).
+        layer_3 = self._project(out_features, 2, patch_h, patch_w)
+        layer_3, h0 = self._temporal(0, layer_3, B, T, caches[0], return_hidden_states)
         layer_3_rn = self.scratch.layer3_rn(layer_3)
+        del layer_3
+
+        layer_4 = self._project(out_features, 3, patch_h, patch_w)
+        layer_4, h1 = self._temporal(1, layer_4, B, T, caches[1], return_hidden_states)
         layer_4_rn = self.scratch.layer4_rn(layer_4)
+        del layer_4
 
         path_4 = self.scratch.refinenet4(layer_4_rn, size=layer_3_rn.shape[2:])
-        path_4, h2 = self.motion_modules[2](path_4.unflatten(0, (B, T)).permute(0, 2, 1, 3, 4), None, None, cached_hidden_state_list[2*N:3*N] if N else None)
-        path_4 = path_4.permute(0, 2, 1, 3, 4).flatten(0, 1)
-        path_3 = self.scratch.refinenet3(path_4, layer_3_rn, size=layer_2_rn.shape[2:])
-        path_3, h3 = self.motion_modules[3](path_3.unflatten(0, (B, T)).permute(0, 2, 1, 3, 4), None, None, cached_hidden_state_list[3*N:] if N else None)
-        path_3 = path_3.permute(0, 2, 1, 3, 4).flatten(0, 1)
+        del layer_4_rn
+        path_4, h2 = self._temporal(2, path_4, B, T, caches[2], return_hidden_states)
+        path_3 = self.scratch.refinenet3(path_4, layer_3_rn, size=(patch_h * 2, patch_w * 2))
+        del path_4, layer_3_rn
+        path_3, h3 = self._temporal(3, path_3, B, T, caches[3], return_hidden_states)
 
-        batch_size = layer_1_rn.shape[0]
-        if batch_size <= micro_batch_size or batch_size % micro_batch_size != 0:
-            path_2 = self.scratch.refinenet2(path_3, layer_2_rn, size=layer_1_rn.shape[2:])
+        # High-resolution, per-frame branch: layers 1/2 are projected lazily per micro-batch so the
+        # 4x / 8x upsampled feature maps never exist for the whole window at once.
+        out_h, out_w = int(patch_h * 14), int(patch_w * 14)
+        if micro_batch_size is None:
+            micro_batch_size = max(1, self.micro_batch_pixels // (out_h * out_w))
+        output = None
+        for i in range(0, batch_size, micro_batch_size):
+            j = min(i + micro_batch_size, batch_size)
+            layer_2_rn = self.scratch.layer2_rn(self._project(out_features, 1, patch_h, patch_w, i, j))
+            path_2 = self.scratch.refinenet2(path_3[i:j], layer_2_rn, size=(patch_h * 4, patch_w * 4))
+            del layer_2_rn
+            layer_1_rn = self.scratch.layer1_rn(self._project(out_features, 0, patch_h, patch_w, i, j))
             path_1 = self.scratch.refinenet1(path_2, layer_1_rn)
-
+            del path_2, layer_1_rn
             out = self.scratch.output_conv1(path_1)
-            out = F.interpolate(
-                out, (int(patch_h * 14), int(patch_w * 14)), mode="bilinear", align_corners=True
-            )
+            del path_1
+            out = F.interpolate(out, (out_h, out_w), mode="bilinear", align_corners=True)
             ori_type = out.dtype
             with torch.autocast(device_type="cuda", enabled=False):
                 out = self.scratch.output_conv2(out.float())
+            if output is None:
+                output = torch.empty((batch_size, *out.shape[1:]), dtype=ori_type, device=out.device)
+            output[i:j] = out
+            del out
 
-            output = out.to(ori_type) 
-        else:
-            ret = []
-            for i in range(0, batch_size, micro_batch_size):
-                path_2 = self.scratch.refinenet2(path_3[i:i + micro_batch_size], layer_2_rn[i:i + micro_batch_size], size=layer_1_rn[i:i + micro_batch_size].shape[2:])
-                path_1 = self.scratch.refinenet1(path_2, layer_1_rn[i:i + micro_batch_size])
-                out = self.scratch.output_conv1(path_1)
-                out = F.interpolate(
-                    out, (int(patch_h * 14), int(patch_w * 14)), mode="bilinear", align_corners=True
-                )
-                ori_type = out.dtype
-                with torch.autocast(device_type="cuda", enabled=False):
-                    out = self.scratch.output_conv2(out.float())
-                ret.append(out.to(ori_type))
-            output = torch.cat(ret, dim=0)
-        
         return output, h0 + h1 + h2 + h3

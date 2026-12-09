@@ -26,6 +26,17 @@ from .util.transform import Resize, NormalizeImage, PrepareForNet
 
 from utils.util import compute_scale_and_shift, get_interpolate_frames
 
+def _autocast_dtype(device_type):
+    """dtype autocast is producing for `device_type`, or None when autocast is off."""
+    try:
+        if not torch.is_autocast_enabled(device_type):
+            return None
+        return torch.get_autocast_dtype(device_type)
+    except TypeError:  # torch < 2.4
+        if device_type == 'cuda' and torch.is_autocast_enabled():
+            return torch.get_autocast_gpu_dtype()
+        return None
+
 # infer settings, do not change
 INFER_LEN = 32
 OVERLAP = 10
@@ -58,12 +69,41 @@ class VideoDepthAnything(nn.Module):
         self.head = DPTHeadTemporal(self.pretrained.embed_dim, features, use_bn, out_channels=out_channels, use_clstoken=use_clstoken, num_frames=num_frames, pe=pe)
         self.metric = metric
 
+    # Max ViT tokens pushed through the DINOv2 encoder at once. Frames are independent in the
+    # encoder, so splitting the window into frame chunks is exact and bounds activation memory.
+    encoder_max_tokens = 2 ** 17
+
+    def forward_features(self, x):
+        B, T, C, H, W = x.shape
+        frames = x.flatten(0, 1)
+        n_frames = frames.shape[0]
+        tokens_per_frame = (H // 14) * (W // 14)
+        chunk = max(1, self.encoder_max_tokens // tokens_per_frame)
+        # Under autocast the head consumes these in half precision anyway, so store them that way
+        # (DINOv2's final LayerNorm otherwise returns fp32, doubling the size of the feature cache).
+        store_dtype = _autocast_dtype(x.device.type)
+
+        features = None
+        for i in range(0, n_frames, chunk):
+            out = self.pretrained.get_intermediate_layers(frames[i:i + chunk], self.intermediate_layer_idx[self.encoder],
+                                                          return_class_token=True)
+            if features is None:
+                features = [tuple(torch.empty((n_frames, *t.shape[1:]), dtype=store_dtype or t.dtype, device=t.device)
+                                  for t in layer) for layer in out]
+            for dst, src in zip(features, out):
+                dst[0][i:i + chunk] = src[0]
+                dst[1][i:i + chunk] = src[1]
+            del out
+        return features
+
     def forward(self, x):
         B, T, C, H, W = x.shape
         patch_h, patch_w = H // 14, W // 14
-        features = self.pretrained.get_intermediate_layers(x.flatten(0,1), self.intermediate_layer_idx[self.encoder], return_class_token=True)
-        depth = self.head(features, patch_h, patch_w, T)[0]
-        depth = F.interpolate(depth, size=(H, W), mode="bilinear", align_corners=True)
+        features = self.forward_features(x)
+        depth = self.head(features, patch_h, patch_w, T, return_hidden_states=False)[0]
+        del features
+        if depth.shape[-2:] != (H, W):
+            depth = F.interpolate(depth, size=(H, W), mode="bilinear", align_corners=True)
         depth = F.relu(depth)
         return depth.squeeze(1).unflatten(0, (B, T)) # return shape [B, T, H, W]
 
@@ -101,8 +141,9 @@ class VideoDepthAnything(nn.Module):
             for i in range(INFER_LEN):
                 cur_list.append(torch.from_numpy(transform({'image': frame_list[frame_id+i].astype(np.float32) / 255.0})['image']).unsqueeze(0).unsqueeze(0))
             cur_input = torch.cat(cur_list, dim=1).to(device)
+            del cur_list
             if pre_input is not None:
-                cur_input[:, :OVERLAP, ...] = pre_input[:, KEYFRAMES, ...]
+                cur_input[:, :OVERLAP, ...] = pre_input
 
             with torch.no_grad():
                 with torch.autocast(device_type=device, enabled=(not fp32)):
@@ -110,9 +151,12 @@ class VideoDepthAnything(nn.Module):
 
             depth = depth.to(cur_input.dtype)
             depth = F.interpolate(depth.flatten(0,1).unsqueeze(1), size=(frame_height, frame_width), mode='bilinear', align_corners=True)
-            depth_list += [depth[i][0].cpu().numpy() for i in range(depth.shape[0])]
+            depth_list += list(depth[:, 0].cpu().numpy())
+            del depth
 
-            pre_input = cur_input
+            # only the keyframes are reused by the next window
+            pre_input = cur_input[:, KEYFRAMES, ...].clone()
+            del cur_input
 
         del frame_list
         gc.collect()

@@ -76,6 +76,31 @@ This work presents **Video Depth Anything** based on [Depth Anything V2](https:/
 
   The Latency and GPU VRAM results are obtained on a single A100 GPU with input of shape 1 x 32 x 518 × 518.
 
+## Low-VRAM fork: 1080p on a 24 GB GPU
+
+This fork reworks inference so **Video-Depth-Anything-Large** processes 1920x1080 video, including native-resolution inference, on a 24 GB card (tested on an RTX 3090 Ti). The original code ran out of memory there even at the default `--input_size 518`. Outputs match the original to floating-point noise (mean relative difference ~1e-4 in fp16, ~2e-5 in fp32).
+
+| VDA-L, 1920x1080 video, fp16 | Model input | Original | This fork (peak allocated) | Whole process (nvidia-smi) |
+|---|---|---|---|---|
+| `--input_size 518` (default) | 518x924 | OOM | 5.8 GiB | 8.2 GB |
+| `--input_size 798` | 798x1414 | OOM | 8.3 GiB | - |
+| `--input_size 1078` (native) | 1078x1918 | OOM | 11.0 GiB | 14.0 GB |
+
+What changed:
+- **Fused attention.** Without xFormers (no wheels exist for current PyTorch), DINOv2 and the temporal attention fell back to an explicit N x N attention matrix. Both now use `torch.nn.functional.scaled_dot_product_attention` (flash or memory-efficient kernels). xFormers is used if it is installed but is no longer needed.
+- **Chunked encoder.** The DINOv2 backbone runs the 32-frame window in frame chunks (`VideoDepthAnything.encoder_max_tokens`). The intermediate features are stored in the autocast dtype rather than fp32.
+- **Chunked temporal modules.** Temporal attention only mixes frames, so each spatial position is independent. The motion modules process spatial positions in chunks (`TemporalTransformer3DModel.max_chunk_elements`), and batch inference no longer keeps the streaming-only hidden-state caches.
+- **Lazy high-resolution head.** The 4x/8x upsampled DPT features (layers 1/2, refinenet2/1, output convs) are built per micro-batch of frames straight from the encoder tokens (`DPTHeadTemporal.micro_batch_pixels`), never for the whole window.
+- **Smaller buffers.** Only the 10 keyframes of the previous window stay on the GPU, `expandable_segments` cuts allocator fragmentation, and `cm.get_cmap` is fixed for matplotlib >= 3.9.
+
+Full-resolution 1080p output (by default `--max_res 1280` downsamples 1080p input to 720p):
+```bash
+python3 run.py --input_video your_1080p.mp4 --encoder vitl --max_res 1920
+# native-resolution inference (slower, ~11 s per 32-frame window on a 3090 Ti)
+python3 run.py --input_video your_1080p.mp4 --encoder vitl --max_res 1920 --input_size 1078
+```
+Measure memory for your own settings with `python3 benchmark_vram.py --encoder vitl --input_size 518 1078 --weights`.
+
 ## Pre-trained Models
 We provide **several models** of varying scales for robust and consistent video depth estimation.
 
